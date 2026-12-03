@@ -4,6 +4,7 @@ import pandas as pd
 import numpy as np
 import os, time
 import math
+import json
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -99,10 +100,80 @@ class SymbolManager:
 
 symbol_manager = SymbolManager()
 
+# --- 共享数据缓存 ---
+# 后台任务每 60 秒抓一次全量数据并序列化，所有 WS 连接共用同一份，
+# 新连接直接发送缓存，不再各自重新抓取。
+class DataCache:
+    def __init__(self):
+        self.init_json = None       # 全量 INIT 的 JSON 文本
+        self.init_by_symbol = {}    # symbol -> 该币的 INIT 字典（给中途新增的币用）
+        self.update_json = None     # 最近 2 根的 UPDATE JSON 文本
+        self.symbols = set()        # 本轮的 symbol 集合
+        self.version = 0
+        self.updated_at = 0.0
+        self.cond = asyncio.Condition()
+
+    async def publish(self, init_payload):
+        """用一轮完整抓取结果刷新缓存。init_payload 即原来要 send_json 的数组。"""
+        update_payload = [
+            {"symbol": r["symbol"], "type": "UPDATE", "data": r["data"][-2:]}
+            for r in init_payload
+        ]
+        init_json = json.dumps(init_payload, separators=(",", ":"), ensure_ascii=False)
+        update_json = json.dumps(update_payload, separators=(",", ":"), ensure_ascii=False)
+        async with self.cond:
+            self.init_json = init_json
+            self.update_json = update_json
+            self.init_by_symbol = {r["symbol"]: r for r in init_payload}
+            self.symbols = {r["symbol"] for r in init_payload}
+            self.updated_at = time.time()
+            self.version += 1
+            self.cond.notify_all()
+
+    async def wait_next(self, version):
+        async with self.cond:
+            await self.cond.wait_for(lambda: self.version > version)
+            return self.version
+
+    async def wait_ready(self, timeout=180.0):
+        waited = 0.0
+        while self.init_json is None:
+            await asyncio.sleep(0.5)
+            waited += 0.5
+            if waited > timeout:
+                return False
+        return True
+
+
+data_cache = DataCache()
+
+
+async def refresh_cache_loop():
+    """后台定时刷新共享缓存，失败时沿用上一轮数据。"""
+    while True:
+        started = time.time()
+        try:
+            symbols = symbol_manager.active_symbols
+            if not symbols:
+                await asyncio.sleep(2)
+                continue
+            results = await asyncio.gather(*[fetch_binance_data(s, True) for s in symbols])
+            valid = [r for r in results if r]
+            if valid:
+                await data_cache.publish(valid)
+                print(f"[CACHE] 已刷新 {len(valid)} 个标的, 耗时 {time.time() - started:.1f}s")
+            else:
+                print("[CACHE] 本轮无有效数据，沿用上一轮缓存")
+        except Exception as e:
+            print(f"[CACHE] 刷新失败，沿用上一轮缓存: {type(e).__name__}: {e}")
+        await asyncio.sleep(max(5.0, 60.0 - (time.time() - started)))
+
+
 @app.on_event("startup")
 async def startup_event():
     # 启动时立即运行一次扫描，并开启后台循环
     asyncio.create_task(symbol_manager.update_symbols_loop())
+    asyncio.create_task(refresh_cache_loop())
 
 # --- 辅助工具 ---
 def clean_val(val):
@@ -217,69 +288,40 @@ async def fetch_binance_data(symbol: str, is_init=False):
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     try:
-        # 初始等待标的扫描完成
-        while not symbol_manager.active_symbols:
-            await asyncio.sleep(1)
-        
-        current_symbols = symbol_manager.active_symbols.copy()
-        initialized_symbols = set()  # 记录哪些symbol已经初始化过（已发送INIT）
+        # 等后台缓存就绪（服务刚启动、第一轮抓取还没完成时会稍等）
+        if not await data_cache.wait_ready():
+            await websocket.close(code=1013)
+            return
 
-        # 💥 第一次全量 INIT
-        init_results = await asyncio.gather(*[fetch_binance_data(s, True) for s in current_symbols])
-        valid_inits = [r for r in init_results if r]
-        if valid_inits:
-            await websocket.send_json(valid_inits)
-            initialized_symbols.update([r["symbol"] for r in valid_inits])
+        sent_version = data_cache.version
+        sent_symbols = set(data_cache.symbols)
+
+        # 💥 直接推送缓存中的全量 INIT，不再当场抓取
+        await websocket.send_text(data_cache.init_json)
 
         while True:
-            await asyncio.sleep(60)
-            
-            new_active_list = symbol_manager.active_symbols
-            added = set(new_active_list) - initialized_symbols
-            removed = initialized_symbols - set(new_active_list)
-            unchanged = set(new_active_list) & initialized_symbols
+            sent_version = await data_cache.wait_next(sent_version)
 
-            # 🧹 Step 1: 清理旧symbols — 从 initialized_symbols 中移除
-            if removed:
-                print(f"[INFO] 移除监控symbol: {removed}")
-                initialized_symbols -= removed  # 本地状态清理
-
-            # 🔥 Step 2: 对新增symbol，尝试INIT推送（需满足>=90根K线）
+            # 🔥 中途新增的标的：补发该币的 INIT（数据不足的币不会进缓存）
+            added = data_cache.symbols - sent_symbols
             if added:
-                print(f"[INFO] 新增监控symbol: {added}")
-                init_tasks = []
-                for s in added:
-                    info = symbol_manager.symbol_info.get(s)
-                    if not info:
-                        continue
+                added_payload = [data_cache.init_by_symbol[s] for s in added if s in data_cache.init_by_symbol]
+                if added_payload:
+                    print(f"[INFO] 新增监控symbol: {[r['symbol'] for r in added_payload]}")
+                    await websocket.send_json(added_payload)
+                    sent_symbols |= {r["symbol"] for r in added_payload}
 
-                    open_time = info['openTime']
-                    current_ms = int(time.time() * 1000)
-                    elapsed_minutes = (current_ms - open_time) / (60 * 1000)
-                    estimated_klines = int(elapsed_minutes / 60)  # 每60分钟一根
+            # 🔄 推送所有当前标的的 UPDATE（最近 2 根）
+            if data_cache.update_json:
+                await websocket.send_text(data_cache.update_json)
 
-                    if estimated_klines < 90:
-                        print(f"[SKIP] Symbol {s} too new: only ~{estimated_klines} klines expected (<90)")
-                        continue
+            # 已被移出监控的标的不再跟踪
+            sent_symbols &= data_cache.symbols
 
-                    init_tasks.append(fetch_binance_data(s, True))
-
-                if init_tasks:
-                    new_init_results = await asyncio.gather(*init_tasks)
-                    valid_new_inits = [r for r in new_init_results if r]
-                    if valid_new_inits:
-                        await websocket.send_json(valid_new_inits)
-                        initialized_symbols.update([r["symbol"] for r in valid_new_inits])
-
-            # 🔄 Step 3: 对仍存在的symbol发送 UPDATE（最近2根）
-            if unchanged:
-                update_results = await asyncio.gather(*[fetch_binance_data(s, False) for s in unchanged])
-                valid_updates = [r for r in update_results if r]
-                if valid_updates:
-                    await websocket.send_json(valid_updates)
-
-    except Exception as e: 
-        print(f"WS Error: {e}")
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        print(f"WS Error: {type(e).__name__}: {e}")
 
 @app.get("/")
 async def get_index():
@@ -287,4 +329,4 @@ async def get_index():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8080)),ws_ping_interval=30,ws_ping_timeout=600)
